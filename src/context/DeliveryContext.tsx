@@ -1531,7 +1531,39 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
       // 4. Send to Cloud Firestore for Immediate Cross-Device Real-Time Sync
       saveRequestToFirestore(newRequest).catch((e) => console.warn('Firestore request save error:', e));
 
-      // 5. Send to Server Backend for Cross-Device Sync with Retry (cold-start tolerant up to 60s)
+      // 5. Trigger Order Notification Email via Serverless / Express endpoint (/api/send-order-email)
+      // Works on Netlify Functions (antalyateslimat.com) AND Express (AI Studio)
+      const emailMode = initialStatus === 'pending_pool' ? 'pool_broadcast' : 'admin_pending';
+      const triggerEmailDispatch = async (attempt = 1) => {
+        try {
+          const res = await fetch('/api/send-order-email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ order: newRequest, mode: emailMode, force: false }),
+            keepalive: true,
+          });
+          const ct = res.headers.get('content-type') || '';
+          if ((!res.ok || !ct.includes('application/json')) && attempt < 3) {
+            setTimeout(() => triggerEmailDispatch(attempt + 1), 1500 * attempt);
+          }
+        } catch {
+          if (attempt < 3) {
+            setTimeout(() => triggerEmailDispatch(attempt + 1), 1500 * attempt);
+          }
+        }
+      };
+      triggerEmailDispatch();
+
+      // Also enqueue to Firestore email_queue as backup for registered pool orders
+      if (initialStatus === 'pending_pool') {
+        enqueueEmailToFirestore({
+          orderId: newRequest.id,
+          trackingCode: newRequest.trackingCode,
+          status: 'pending',
+        }).catch(() => {});
+      }
+
+      // 6. Send to Server Backend for Cross-Device Sync with Retry (Express/AI Studio)
       const pushToServer = async (reqPayload: DeliveryRequest, attempt = 1) => {
         try {
           const res = await fetch('/api/requests', {
@@ -1540,13 +1572,14 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
             body: JSON.stringify(reqPayload),
             keepalive: true,
           });
-          if (!res.ok && attempt < 8) {
-            const delayMs = Math.min(6000, 1000 * attempt);
+          const ct = res.headers.get('content-type') || '';
+          if ((!res.ok || !ct.includes('application/json')) && attempt < 3) {
+            const delayMs = Math.min(4000, 1000 * attempt);
             setTimeout(() => pushToServer(reqPayload, attempt + 1), delayMs);
           }
         } catch (err) {
-          if (attempt < 8) {
-            const delayMs = Math.min(6000, 1000 * attempt);
+          if (attempt < 3) {
+            const delayMs = Math.min(4000, 1000 * attempt);
             setTimeout(() => pushToServer(reqPayload, attempt + 1), delayMs);
           }
         }
@@ -1593,31 +1626,65 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
         )
       );
 
-      // Primary Channel: Direct Cloud Firestore document update
+      // Primary Channel: Direct Serverless / Express Email Endpoint (/api/send-order-email)
+      const updatedOrderForMail: DeliveryRequest = {
+        ...targetOrder,
+        status: 'pending_pool',
+        approvedAt: targetOrder.approvedAt || now,
+        updatedAt: now,
+      };
+
+      let directApiMessage: string | null = null;
+      let directApiSuccess: boolean | null = null;
+      try {
+        const res = await fetch('/api/send-order-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ order: updatedOrderForMail, mode: 'pool_broadcast', force: true }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          directApiSuccess = Boolean(data.success);
+          directApiMessage = data.message || data.error || null;
+        }
+      } catch (e) {
+        console.warn('Direct /api/send-order-email error:', e);
+      }
+
+      // Secondary Channel: Direct Cloud Firestore document update
       updateRequestInFirestore(orderId, {
         status: 'pending_pool',
         approvedAt: targetOrder.approvedAt || now,
         updatedAt: now,
-        emailDispatched: false,
-        forceDispatchEmail: true,
+        emailDispatched: directApiSuccess === true,
+        forceDispatchEmail: directApiSuccess !== true,
       }).catch((e) => console.warn('Firestore update order error:', e));
 
-      // Secondary Channel: Explicit Firestore Email Queue Task
-      enqueueEmailToFirestore({
-        orderId: orderId,
-        trackingCode: trackingCode,
-        status: 'pending',
-      }).catch((e) => console.warn('Firestore enqueue email error:', e));
+      // Tertiary Channel: Firestore Email Queue Task & Legacy Express Fallback
+      if (directApiSuccess !== true) {
+        enqueueEmailToFirestore({
+          orderId: orderId,
+          trackingCode: trackingCode,
+          status: 'pending',
+        }).catch((e) => console.warn('Firestore enqueue email error:', e));
 
-      // Tertiary Channel: Optional Background API Trigger (silent fire-and-forget)
-      fetch(`/api/requests/${encodeURIComponent(orderId)}/resend-email`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-      }).catch(() => {});
+        fetch(`/api/requests/${encodeURIComponent(orderId)}/resend-email`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        }).catch(() => {});
+      }
+
+      if (directApiSuccess === false && directApiMessage) {
+        return {
+          success: false,
+          message: directApiMessage,
+        };
+      }
 
       return {
         success: true,
-        message: `#${trackingCode} kuryelere e-posta iletilmek üzere kuyruğa alındı.`,
+        message: directApiMessage || `#${trackingCode} kuryelere ve yöneticiye e-posta iletildi.`,
       };
     }
 
@@ -1933,36 +2000,53 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
   // Manager approves order from pending_admin -> drops into courier pool
   const approveRequestForPool = useCallback((requestId: string) => {
     const now = new Date().toISOString();
-    let approvedOrder: DeliveryRequest | null = null;
-    setRequests((prev) =>
-      prev.map((req) => {
-        if (req.id === requestId) {
-          const updated = {
-            ...req,
-            status: 'pending_pool' as const,
-            approvedAt: now,
-            updatedAt: now,
-            emailDispatched: false,
-            forceDispatchEmail: true,
-          };
-          approvedOrder = updated;
-          return updated;
+    const existingOrder =
+      requests.find((r) => r.id === requestId) || prevRequestsMapRef.current.get(requestId) || null;
+
+    const approvedOrder: DeliveryRequest | null = existingOrder
+      ? {
+          ...existingOrder,
+          status: 'pending_pool',
+          approvedAt: now,
+          updatedAt: now,
+          emailDispatched: false,
+          forceDispatchEmail: true,
         }
-        return req;
-      })
+      : null;
+
+    setRequests((prev) =>
+      prev.map((req) =>
+        req.id === requestId
+          ? {
+              ...req,
+              status: 'pending_pool' as const,
+              approvedAt: now,
+              updatedAt: now,
+              emailDispatched: false,
+              forceDispatchEmail: true,
+            }
+          : req
+      )
     );
 
     if (approvedOrder) {
-      const ao = approvedOrder as DeliveryRequest;
-      if (ao.id) prevRequestsMapRef.current.set(ao.id, ao);
-      if (ao.trackingCode) prevRequestsMapRef.current.set(ao.trackingCode, ao);
+      if (approvedOrder.id) prevRequestsMapRef.current.set(approvedOrder.id, approvedOrder);
+      if (approvedOrder.trackingCode) prevRequestsMapRef.current.set(approvedOrder.trackingCode, approvedOrder);
       dispatchOrderStatusNotification({
-        order: ao,
+        order: approvedOrder,
         previousStatus: 'pending_admin',
         newStatus: 'pending_pool',
         currentUserId: currentUser.id,
         userRole: currentUser.role,
       });
+
+      // Immediately dispatch pool email to admin + all registered couriers via Netlify Function / Express
+      fetch('/api/send-order-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: approvedOrder, mode: 'pool_broadcast', force: true }),
+        keepalive: true,
+      }).catch(() => {});
     }
 
     updateRequestInFirestore(requestId, {
@@ -1973,8 +2057,8 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
       forceDispatchEmail: true,
     }).catch(() => {});
 
-    // Explicitly enqueue email task to Firestore email_queue
-    const approvedCode = (approvedOrder as DeliveryRequest | null)?.trackingCode || 'ANT-0000';
+    // Explicitly enqueue email task to Firestore email_queue as backup
+    const approvedCode = approvedOrder?.trackingCode || 'ANT-0000';
     enqueueEmailToFirestore({
       orderId: requestId,
       trackingCode: approvedCode,
@@ -1984,7 +2068,7 @@ const mergeOrderLists = (existingList: DeliveryRequest[], incomingList: Delivery
     fetch(`/api/requests/${requestId}/approve-pool`, {
       method: 'POST',
     }).catch(() => {});
-  }, [currentUser]);
+  }, [currentUser, requests]);
 
   // Courier releases task before picking up -> drops back to pool
   const releaseRequestBackToPool = useCallback((requestId: string) => {

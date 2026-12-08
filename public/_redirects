@@ -1,2 +1,3 @@
 https://www.antalyateslimat.com/* https://antalyateslimat.com/:splat 301!
+/api/send-order-email  /.netlify/functions/send-order-email  200!
 /*    /index.html   200

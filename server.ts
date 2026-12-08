@@ -349,13 +349,18 @@ function saveDatabase() {
 // Initial DB load
 loadDatabase();
 
-// In-memory set to prevent duplicate emails for the same order ID or tracking code
+// In-memory sets to prevent duplicate emails for the same order ID or tracking code
 const dispatchedEmailOrderIds = new Set<string>();
+const dispatchedAdminEmailOrderIds = new Set<string>();
 if (Array.isArray(dbState.requests)) {
   dbState.requests.forEach((r) => {
     if (r.emailDispatched) {
       if (r.id) dispatchedEmailOrderIds.add(r.id);
       if (r.trackingCode) dispatchedEmailOrderIds.add(r.trackingCode);
+    }
+    if (r.adminEmailDispatched) {
+      if (r.id) dispatchedAdminEmailOrderIds.add(r.id);
+      if (r.trackingCode) dispatchedAdminEmailOrderIds.add(r.trackingCode);
     }
   });
 }
@@ -596,6 +601,7 @@ export interface EmailJob {
   orderId: string;
   trackingCode: string;
   isTest?: boolean;
+  isAdminOnlyPending?: boolean;
   specificRecipient?: string;
   recipients: string[];
   subject: string;
@@ -783,28 +789,45 @@ async function processEmailQueue() {
         job.durationMs = Date.now() - startTime;
         job.isRealDelivery = isRealDelivery;
 
-        // Deduplication records
-        if (job.orderId) dispatchedEmailOrderIds.add(job.orderId);
-        if (job.trackingCode) dispatchedEmailOrderIds.add(job.trackingCode);
-
-        // Update in-memory order object
+        // Deduplication records (keep admin pending alerts separate from courier pool broadcast!)
         const order = dbState.requests.find((r) => r.id === job.orderId || r.trackingCode === job.trackingCode);
-        if (order) {
-          order.emailDispatched = true;
-          order.emailDispatchedAt = job.completedAt;
-        }
-
-        // Update Firestore document directly
-        if (serverFirestoreDb && job.orderId) {
-          try {
-            const reqDocRef = doc(serverFirestoreDb, 'delivery_requests', job.orderId);
-            const docPayload = order
-              ? { ...order, emailDispatched: true, emailDispatchedAt: job.completedAt }
-              : { emailDispatched: true, emailDispatchedAt: job.completedAt };
-            setDoc(reqDocRef, JSON.parse(JSON.stringify(docPayload)), { merge: true })
-              .catch((e) => console.warn('[FIRESTORE UPDATE DISPATCH ERR]', e.message));
-          } catch (e: any) {
-            console.warn('[FIRESTORE DOC REF ERR]', e.message);
+        if (job.isAdminOnlyPending) {
+          if (job.orderId) dispatchedAdminEmailOrderIds.add(job.orderId);
+          if (job.trackingCode) dispatchedAdminEmailOrderIds.add(job.trackingCode);
+          if (order) {
+            order.adminEmailDispatched = true;
+            order.adminEmailDispatchedAt = job.completedAt;
+          }
+          if (serverFirestoreDb && job.orderId) {
+            try {
+              const reqDocRef = doc(serverFirestoreDb, 'delivery_requests', job.orderId);
+              setDoc(
+                reqDocRef,
+                { adminEmailDispatched: true, adminEmailDispatchedAt: job.completedAt },
+                { merge: true }
+              ).catch((e) => console.warn('[FIRESTORE UPDATE ADMIN DISPATCH ERR]', e.message));
+            } catch (e: any) {
+              console.warn('[FIRESTORE DOC REF ERR]', e.message);
+            }
+          }
+        } else {
+          if (job.orderId) dispatchedEmailOrderIds.add(job.orderId);
+          if (job.trackingCode) dispatchedEmailOrderIds.add(job.trackingCode);
+          if (order) {
+            order.emailDispatched = true;
+            order.emailDispatchedAt = job.completedAt;
+          }
+          if (serverFirestoreDb && job.orderId) {
+            try {
+              const reqDocRef = doc(serverFirestoreDb, 'delivery_requests', job.orderId);
+              const docPayload = order
+                ? { ...order, emailDispatched: true, emailDispatchedAt: job.completedAt }
+                : { emailDispatched: true, emailDispatchedAt: job.completedAt };
+              setDoc(reqDocRef, JSON.parse(JSON.stringify(docPayload)), { merge: true })
+                .catch((e) => console.warn('[FIRESTORE UPDATE DISPATCH ERR]', e.message));
+            } catch (e: any) {
+              console.warn('[FIRESTORE DOC REF ERR]', e.message);
+            }
           }
         }
 
@@ -1213,6 +1236,108 @@ ${isTest ? 'NOT: Bu e-posta yalnızca yönetici kutusuna test olarak gönderilmi
   };
 }
 
+// Admin-only notification for pending_admin (voice/guest) orders so manager is alerted immediately
+// without notifying couriers until approval!
+function enqueueAdminPendingOrderEmail(order: any, isForce = false) {
+  const orderId = order.id || '';
+  const trackingCode = order.trackingCode || orderId || 'ANT-0000';
+  const isTest = isTestOrFakeOrder(order);
+
+  const newOrderEmailsEnabled = dbState.smtpConfig?.newOrderEmailsEnabled !== false;
+  if (!newOrderEmailsEnabled && !isForce) {
+    return { success: true, status: 'disabled', message: 'Yeni talep e-posta bildirimleri kapalı.' };
+  }
+
+  if (isTest && !isForce) {
+    return { success: true, status: 'test_skipped', message: 'Test siparişi atlandı.' };
+  }
+
+  if (!isForce) {
+    const alreadySentAdmin =
+      order.adminEmailDispatched === true ||
+      (orderId && dispatchedAdminEmailOrderIds.has(orderId)) ||
+      (trackingCode && dispatchedAdminEmailOrderIds.has(trackingCode)) ||
+      emailQueue.some(
+        (j) =>
+          j.isAdminOnlyPending &&
+          (j.orderId === orderId || j.trackingCode === trackingCode) &&
+          (j.status === 'pending' || j.status === 'processing' || j.status === 'sent')
+      );
+    if (alreadySentAdmin) {
+      return { success: true, status: 'already_sent_admin', message: 'Yönetici uyarısı daha önce gönderildi.' };
+    }
+  }
+
+  const adminEmail = (dbState.smtpConfig?.user || 'kuryeantalyam@gmail.com').trim().toLowerCase();
+  const recipients = Array.from(new Set(['kuryeantalyam@gmail.com', adminEmail].filter((e) => e.includes('@'))));
+  const senderDist = order.sender?.district || 'Antalya';
+  const receiverDist = order.receiver?.district || 'Antalya';
+  const price = Number(order.price) || 200;
+  const sourceTag = order.isVoiceOrder ? 'Sesli Asistan' : 'Misafir Müşteri';
+  const subject = `[ONAY BEKLEYEN YENİ TALEP] #${trackingCode} | ${senderDist} ➔ ${receiverDist} | ${price} TL (${sourceTag})`;
+
+  const textContent = [
+    `ANTALYA TESLİMAT - ONAY BEKLEYEN YENİ SİPARİŞ (${sourceTag})`,
+    `Takip Kodu : #${trackingCode}`,
+    `Güzergah   : ${senderDist} -> ${receiverDist}`,
+    `Ücret      : ${price} TL`,
+    `Gönderici  : ${order.sender?.contactName || 'Müşteri'} (${order.sender?.contactPhone || '-'})`,
+    `Alış Adres : ${order.sender?.addressDetail || order.sender?.address || '-'}`,
+    `Alıcı      : ${order.receiver?.contactName || 'Alıcı'} (${order.receiver?.contactPhone || '-'})`,
+    `Teslimat   : ${order.receiver?.addressDetail || order.receiver?.address || '-'}`,
+    order.noteForCourier ? `Not        : ${order.noteForCourier}` : '',
+    'Onaylamak için: https://antalyateslimat.com/yonetim',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const htmlContent = `<!DOCTYPE html><html lang="tr"><body style="margin:0;padding:16px;background:#03140e;font-family:Arial,sans-serif;color:#fff;">
+    <div style="max-width:600px;margin:0 auto;background:#022017;border:1px solid #f59e0b;border-radius:16px;overflow:hidden;">
+      <div style="background:linear-gradient(135deg,#b45309,#92400e);padding:18px 22px;">
+        <div style="font-size:11px;font-weight:800;color:#fde68a;text-transform:uppercase;">⏳ ONAY BEKLEYEN YENİ TALEP (${sourceTag})</div>
+        <h1 style="margin:8px 0 4px;font-size:22px;color:#fff;">Takip No: #${trackingCode}</h1>
+        <p style="margin:0;font-size:13px;color:#fef3c7;">${senderDist} ➔ ${receiverDist} | <strong>${price} TL</strong></p>
+      </div>
+      <div style="padding:20px 22px;font-size:13px;line-height:1.5;color:#d1fae5;">
+        <p><strong>Gönderici:</strong> ${order.sender?.contactName || 'Müşteri'} (${order.sender?.contactPhone || '-'})<br>${order.sender?.addressDetail || order.sender?.address || '-'}</p>
+        <p><strong>Alıcı:</strong> ${order.receiver?.contactName || 'Alıcı'} (${order.receiver?.contactPhone || '-'})<br>${order.receiver?.addressDetail || order.receiver?.address || '-'}</p>
+        ${order.noteForCourier ? `<p><strong>Not:</strong> ${order.noteForCourier}</p>` : ''}
+        <div style="text-align:center;margin-top:20px;">
+          <a href="https://antalyateslimat.com/yonetim" style="display:inline-block;background:#f59e0b;color:#0f172a;font-weight:800;font-size:14px;padding:12px 24px;border-radius:10px;text-decoration:none;">Talebi İncele & Kurye Havuzuna Onayla</a>
+        </div>
+      </div>
+    </div>
+  </body></html>`;
+
+  const job: EmailJob = {
+    id: `job-admin-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    orderId,
+    trackingCode,
+    isTest: true, // Prevents BCC broadcast; sends ONLY to admin primary recipient
+    isAdminOnlyPending: true,
+    recipients,
+    subject,
+    textContent,
+    htmlContent,
+    status: 'pending',
+    attempts: 0,
+    maxAttempts: 3,
+    createdAt: new Date().toISOString(),
+  };
+
+  emailQueue.unshift(job);
+  if (emailQueue.length > 200) emailQueue.splice(200);
+  emailQueueEvents.emit('job_enqueued');
+
+  return {
+    success: true,
+    jobId: job.id,
+    status: 'queued_admin_pending',
+    recipients,
+    message: 'Onay bekleyen talep yönetici e-posta adresine iletilmek üzere sıraya alındı.',
+  };
+}
+
 // ==========================================
 // DIRECT FIRESTORE REAL-TIME SYNCHRONIZATION
 // ==========================================
@@ -1322,31 +1447,44 @@ function initFirestoreSync() {
           );
           let previousStatus: string | undefined = undefined;
           let wasEmailDispatched = false;
+          let wasAdminEmailDispatched = false;
 
           if (existingIdx >= 0) {
             const currentReq = dbState.requests[existingIdx];
             previousStatus = currentReq.status;
             wasEmailDispatched = Boolean(currentReq.emailDispatched);
+            wasAdminEmailDispatched = Boolean(currentReq.adminEmailDispatched);
             dbState.requests[existingIdx] = { ...currentReq, ...fullOrder };
           } else {
             dbState.requests.unshift(fullOrder);
             newOrUpdatedCount++;
           }
 
-          // Check if email needs to be dispatched (ONLY for pool orders, never while pending_admin!)
+          // Check if email needs to be dispatched:
+          // - pending_admin: notify ONLY admin (kuryeantalyam@gmail.com) so they can approve
+          // - pending_pool: notify admin + ALL registered couriers
           const isTest = isTestOrFakeOrder(fullOrder);
           const isOrderEmailsActive = dbState.smtpConfig?.newOrderEmailsEnabled !== false;
           const isApprovedPool = fullOrder.status === 'pending_pool';
+          const isPendingAdmin = fullOrder.status === 'pending_admin';
 
-          // Detect email-eligible pool publish events:
-          // 1. Explicit manager approval transition: pending_admin -> pending_pool
-          // 2. Brand-new registered customer order published directly into pending_pool (within 4 hours, not yet emailed)
-          // 3. Explicit forceDispatchEmail flag set by manager in UI
-          // 4. Recently approved pool order whose email has not yet been dispatched
           const approvedAtMs = fullOrder.approvedAt ? new Date(fullOrder.approvedAt).getTime() : 0;
           const createdAtMs = fullOrder.createdAt ? new Date(fullOrder.createdAt).getTime() : 0;
           const referenceMs = Math.max(approvedAtMs, createdAtMs);
           const isRecent = referenceMs > 0 && (Date.now() - referenceMs) <= (4 * 60 * 60 * 1000);
+
+          if (
+            isPendingAdmin &&
+            !isTest &&
+            isOrderEmailsActive &&
+            isRecent &&
+            !fullOrder.adminEmailDispatched &&
+            !wasAdminEmailDispatched
+          ) {
+            console.log(`[FIRESTORE SYNC] ⏳ New pending_admin order #${trackingCode} (${docId}) detected! Alerting admin email...`);
+            enqueueAdminPendingOrderEmail(fullOrder, false);
+          }
+
           const isManagerApprovalTransition = previousStatus === 'pending_admin' && isApprovedPool;
           const isNewDirectPoolOrder =
             !previousStatus &&
@@ -1896,10 +2034,14 @@ app.post('/api/requests', (req, res) => {
       setDoc(doc(serverFirestoreDb, 'delivery_requests', newRequest.id), JSON.parse(JSON.stringify(newRequest)), { merge: true }).catch((e: any) => console.warn('[SERVER FIRESTORE SAVE WARN]', e?.message));
     }
 
-    // Only dispatch emails to couriers if already in pending_pool; pending_admin waits for manager approval!
+    // Dispatch email:
+    // - pending_pool -> notify admin + all registered couriers
+    // - pending_admin -> notify admin ONLY (kuryeantalyam@gmail.com) so they can approve
     let queueResult: any = { status: 'pending_admin_approval' };
     if (newRequest.status === 'pending_pool') {
       queueResult = enqueueNewOrderEmail(newRequest, undefined, isAlreadyDispatched ? false : false);
+    } else if (newRequest.status === 'pending_admin') {
+      queueResult = enqueueAdminPendingOrderEmail(newRequest, false);
     }
 
     // Return response immediately (<10ms)
@@ -1912,13 +2054,60 @@ app.post('/api/requests', (req, res) => {
         status: queueResult.status || 'queued',
         isRealDelivery: true,
         message: newRequest.status === 'pending_admin'
-          ? 'Sipariş yönetici onayına iletildi. Onaylandıktan sonra kurye havuzuna düşecektir.'
-          : 'Sipariş kurye havuzuna iletildi.',
+          ? 'Sipariş yönetici onayına iletildi ve yöneticiye bildirim gönderildi.'
+          : 'Sipariş kurye havuzuna iletildi ve kuryelere bildirim gönderildi.',
       },
     });
   } catch (err: any) {
     console.error('Error creating request:', err);
     res.status(500).json({ error: err.message || 'Sunucu hatası' });
+  }
+});
+
+// Unified order email endpoint (mirrors netlify/functions/send-order-email.ts for Express/AI Studio)
+app.post('/api/send-order-email', (req, res) => {
+  try {
+    const { order, mode = 'auto', force = false, targetEmail } = req.body || {};
+    if (!order || !order.id) {
+      return res.status(400).json({ success: false, error: 'Sipariş verisi eksik.' });
+    }
+
+    const effectiveMode =
+      mode === 'admin_pending'
+        ? 'admin_pending'
+        : mode === 'pool_broadcast'
+        ? 'pool_broadcast'
+        : order.status === 'pending_admin'
+        ? 'admin_pending'
+        : 'pool_broadcast';
+
+    if (effectiveMode === 'admin_pending') {
+      const queueResult = enqueueAdminPendingOrderEmail(order, Boolean(force));
+      return res.json({
+        success: true,
+        status: queueResult.status,
+        recipientsCount: (queueResult as any).recipients?.length || 1,
+        message: queueResult.message,
+      });
+    }
+
+    if (force) {
+      if (order.id) dispatchedEmailOrderIds.delete(order.id);
+      if (order.trackingCode) dispatchedEmailOrderIds.delete(order.trackingCode);
+    }
+    const queueResult = enqueueNewOrderEmail(
+      order,
+      typeof targetEmail === 'string' ? targetEmail : undefined,
+      Boolean(force)
+    );
+    return res.json({
+      success: true,
+      status: queueResult.status,
+      recipientsCount: (queueResult as any).recipients?.length || 0,
+      message: queueResult.message,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Sunucu hatası' });
   }
 });
 

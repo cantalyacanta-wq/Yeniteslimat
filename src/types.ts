@@ -134,6 +134,8 @@ export interface DeliveryRequest {
   // Email Notification
   emailDispatched?: boolean;
   emailDispatchedAt?: string;
+  adminEmailDispatched?: boolean;
+  adminEmailDispatchedAt?: string;
   forceDispatchEmail?: boolean;
 }
 
