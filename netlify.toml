@@ -5,6 +5,7 @@
 [build.environment]
   NODE_VERSION = "22"
   NPM_FLAGS = "--include=dev --legacy-peer-deps"
+  SECRETS_SCAN_OMIT_KEYS = "SMTP_USER,VITE_GOOGLE_MAPS_API_KEY"
 
 [functions]
   directory = "netlify/functions"

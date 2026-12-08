@@ -8,8 +8,8 @@ const transporter = nodemailer.createTransport({
   maxConnections: 3,
   maxMessages: 100,
   auth: {
-    user: 'kuryeantalyam@gmail.com',
-    pass: 'tlnsrezkaobytsvg',
+    user: process.env.SMTP_USER || 'kuryeantalyam@gmail.com',
+    pass: process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '',
   },
 });
 

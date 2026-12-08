@@ -373,7 +373,7 @@ export const AdminManagement: React.FC = () => {
     setIsSavingSmtp(true);
     setSmtpSaveFeedback(null);
 
-    const effectivePass = (smtpPass.trim() !== '') ? smtpPass.trim() : 'tlnsrezkaobytsvg';
+    const effectivePass = smtpPass.trim();
     const effectiveUser = (smtpUser.trim() !== '') ? smtpUser.trim() : 'kuryeantalyam@gmail.com';
 
     // Persist locally immediately

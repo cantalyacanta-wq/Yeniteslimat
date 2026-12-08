@@ -23,7 +23,7 @@ export default async function handler(req: any, res: any) {
     const cleanCode = String(code).trim();
 
     const senderUser = (process.env.SMTP_USER || process.env.GMAIL_USER || 'kuryeantalyam@gmail.com').trim();
-    const senderPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || 'tlnsrezkaobytsvg').replace(/\s+/g, '').trim();
+    const senderPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '').trim();
 
     const subject = `Antalya Kurye - 4 Haneli Güvenlik Kodunuz: ${cleanCode}`;
     const textContent = `Sayın Müşterimiz,\n\nMüşteri hizmetleri sesli asistanımız üzerinden oluşturduğunuz kurye talebini onaylamak için 4 haneli güvenlik kodunuz: ${cleanCode}\n\nBu kod 10 dakika süreyle geçerlidir.\n\nAntalya Şehir İçi Moto Kurye Teslimat 7/24`;

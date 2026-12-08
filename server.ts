@@ -223,8 +223,8 @@ const DEFAULT_SMTP_CONFIG: SmtpConfig = {
   host: 'smtp.gmail.com',
   port: 587,
   secure: false,
-  user: 'kuryeantalyam@gmail.com',
-  pass: 'tlnsrezkaobytsvg',
+  user: process.env.SMTP_USER || process.env.GMAIL_USER || 'kuryeantalyam@gmail.com',
+  pass: process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '',
   fromName: 'Antalya Şehir İçi Teslimat 7/24',
   fromEmail: 'kuryeantalyam@gmail.com',
   enabled: true,
@@ -285,7 +285,8 @@ function loadDatabase() {
         );
 
         const existingSmtp = parsed.smtpConfig || {};
-        const savedPass = (existingSmtp.pass && existingSmtp.pass.trim() !== '') ? existingSmtp.pass : 'tlnsrezkaobytsvg';
+        const envPassFallback = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '').trim();
+        const savedPass = (existingSmtp.pass && existingSmtp.pass.trim() !== '') ? existingSmtp.pass : envPassFallback;
         const smtpCfg: SmtpConfig = {
           service: existingSmtp.service || 'gmail',
           host: existingSmtp.host || 'smtp.gmail.com',
@@ -633,7 +634,7 @@ function getMailTransporter() {
   const envPass = process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD;
 
   const user = (cfg?.user || envUser || 'kuryeantalyam@gmail.com').trim();
-  const pass = (cfg?.pass || envPass || 'tlnsrezkaobytsvg').replace(/\s+/g, '').trim();
+  const pass = (cfg?.pass || envPass || '').replace(/\s+/g, '').trim();
   const fromName = cfg?.fromName || 'Antalya Şehir İçi Teslimat 7/24';
   const fromEmail = cfg?.fromEmail || user || 'kuryeantalyam@gmail.com';
   const fromAddress = `"${fromName}" <${fromEmail}>`;
@@ -3234,8 +3235,8 @@ async function processPasswordResetRequest(params: {
   const dateStr = now.toLocaleDateString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
   const cfg = dbState.smtpConfig;
-  const smtpUser = (cfg?.user || 'kuryeantalyam@gmail.com').trim();
-  const smtpPass = (cfg?.pass || 'tlnsrezkaobytsvg').replace(/\s+/g, '').trim();
+  const smtpUser = (cfg?.user || process.env.SMTP_USER || process.env.GMAIL_USER || 'kuryeantalyam@gmail.com').trim();
+  const smtpPass = (cfg?.pass || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '').trim();
   const fromName = cfg?.fromName || 'Antalya Şehir İçi Teslimat 7/24';
   const fromAddress = `"${fromName}" <${smtpUser}>`;
   const isSelfSent = targetEmail.toLowerCase() === smtpUser.toLowerCase();
@@ -3993,8 +3994,8 @@ app.post('/api/ai-voice/send-code', async (req, res) => {
     `;
 
     // Direct high-reliability SSL dispatch via port 465
-    const senderUser = 'kuryeantalyam@gmail.com';
-    const senderPass = 'tlnsrezkaobytsvg';
+    const senderUser = (dbState.smtpConfig?.user || process.env.SMTP_USER || process.env.GMAIL_USER || 'kuryeantalyam@gmail.com').trim();
+    const senderPass = (dbState.smtpConfig?.pass || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '').trim();
     const directTransporter = nodemailer.createTransport({
       host: 'smtp.gmail.com',
       port: 465,
